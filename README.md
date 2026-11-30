@@ -252,17 +252,17 @@ The tool the agent is expected to call is shown after each prompt.
 
 `deidentify` does the following:
 
-- removes or empties identifying attributes;
+- removes or empties identifying attributes (Basic Profile subset, including station/detector IDs and common person-name sequences);
 - drops private tags and overlay or curve groups;
 - replaces PatientName and PatientID with pseudonyms;
 - remaps instance UIDs consistently;
 - by default, shifts dates by a per-patient offset of 1 to 730 days.
 
-It records what it did in `DeidentificationMethodCodeSequence`.
+It records profile options in `DeidentificationMethodCodeSequence`, and returns an `audit` summary (elements removed/emptied, private tags, overlays, remapped UIDs, shifted dates, pixel-risk file count) plus residual-risk `warnings`.
 
 To get the same pseudonyms and UIDs across runs, set a secret key in the environment variable named by `deid_key_env` (default `DICOM_AGENT_MCP_DEID_KEY`). Without a key, each call uses a random key and the result reports `linkable: false`.
 
-It does **not** remove text burned into the pixels; affected modalities produce a warning. It is a research aid, not a certified de-identification tool.
+It does **not** remove text burned into the pixels; `BurnedInAnnotation=YES` and risk modalities (e.g. US, SC) produce a warning. It is a research aid, not a certified de-identification tool.
 
 ## Architecture
 

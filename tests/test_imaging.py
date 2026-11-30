@@ -278,6 +278,9 @@ def test_deidentify_series(local, monkeypatch):
     monkeypatch.setenv("DICOM_AGENT_MCP_DEID_KEY", "test-secret")
     result = service.deidentify([str(inbox / "axial")])
     assert result["count"] == SLICES and result["linkable"] and result["date_mode"] == "shift"
+    assert result["audit"]["removed_elements"] >= SLICES  # InstitutionName etc. on each slice
+    assert result["audit"]["private_tags_removed"] >= SLICES
+    assert result["audit"]["pixel_risk_files"] == 0
     outputs = [dcmread(f["output"]) for f in result["files"]]
     originals = [dcmread(f["source"]) for f in result["files"]]
     first = outputs[0]
@@ -310,3 +313,70 @@ def test_deidentify_without_key_is_not_linkable(local, monkeypatch):
     assert not a["linkable"] and da.StudyInstanceUID != db.StudyInstanceUID
     assert da.StudyDate == "20240315" and da.SeriesDescription == "Jane Doe chest"
     assert any("descriptions" in w for w in a["warnings"])
+
+
+def test_deidentify_audit_and_profile_extras(local, monkeypatch):
+    service, inbox = local
+    monkeypatch.setenv("DICOM_AGENT_MCP_DEID_KEY", "test-secret")
+    path = inbox / "axial" / "slice000.dcm"
+    ds = dcmread(path)
+    ds.ConsultingPhysicianName = "Watson^John"
+    ds.StationName = "CT01"
+    ds.DetectorID = "DET-9"
+    ds.save_as(path)
+
+    result = service.deidentify([str(path)])
+    audit = result["audit"]
+    out = dcmread(result["files"][0]["output"])
+    assert "ConsultingPhysicianName" not in out and "StationName" not in out and "DetectorID" not in out
+    assert audit["removed_elements"] >= 3
+    assert audit["emptied_elements"] >= 1
+    assert audit["private_tags_removed"] >= 1
+    assert audit["uids_remapped"] >= 1
+    assert audit["dates_shifted"] >= 1
+    assert audit["pixel_risk_files"] == 0
+    assert audit["overlays_curves_removed"] == 0
+    assert audit["private_tags_kept"] == 0
+
+
+def test_deidentify_burned_in_and_pixel_risk_modality(local, monkeypatch):
+    service, inbox = local
+    monkeypatch.setenv("DICOM_AGENT_MCP_DEID_KEY", "test-secret")
+
+    burned = inbox / "burned.dcm"
+    ds = make_slice(0)
+    ds.BurnedInAnnotation = "YES"
+    ds.save_as(burned, enforce_file_format=True)
+    burned_result = service.deidentify([str(burned)])
+    assert burned_result["audit"]["pixel_risk_files"] == 1
+    assert any("BurnedInAnnotation is YES" in w for w in burned_result["warnings"])
+
+    us = inbox / "us.dcm"
+    ds = make_slice(1)
+    ds.Modality = "US"
+    ds.save_as(us, enforce_file_format=True)
+    us_result = service.deidentify([str(us)])
+    assert us_result["audit"]["pixel_risk_files"] == 1
+    assert any("US images often carry burned-in" in w for w in us_result["warnings"])
+
+
+def test_deidentify_overlays_and_keep_private(local, monkeypatch):
+    service, inbox = local
+    monkeypatch.setenv("DICOM_AGENT_MCP_DEID_KEY", "test-secret")
+    path = inbox / "axial" / "slice001.dcm"
+    ds = dcmread(path)
+    ds.add_new(0x6000_0010, "US", 16)
+    ds.add_new(0x6000_0011, "US", 16)
+    ds.add_new(0x6000_3000, "OW", b"\x00" * 32)
+    ds.save_as(path)
+
+    scrubbed = service.deidentify([str(path)])
+    out = dcmread(scrubbed["files"][0]["output"])
+    assert scrubbed["audit"]["overlays_curves_removed"] >= 3
+    assert (0x6000, 0x0010) not in out and (0x0009, 0x1001) not in out
+
+    kept = service.deidentify([str(path)], keep_private=True)
+    kept_ds = dcmread(kept["files"][0]["output"])
+    assert kept["audit"]["private_tags_kept"] >= 1 and kept["audit"]["private_tags_removed"] == 0
+    assert (0x0009, 0x1001) in kept_ds
+    assert any("Private tags were kept" in w for w in kept["warnings"])

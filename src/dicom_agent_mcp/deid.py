@@ -34,13 +34,23 @@ REMOVE = [
     "InsurancePlanIdentification", "ResponsiblePerson", "ResponsibleOrganization", "MedicalAlerts", "Allergies",
     "PerformingPhysicianName", "NameOfPhysiciansReadingStudy", "OperatorsName", "PhysiciansOfRecord",
     "RequestingPhysician", "ScheduledPerformingPhysicianName", "ContentCreatorName", "ReferringPhysicianAddress",
-    "ReferringPhysicianTelephoneNumbers", "InstitutionName", "InstitutionAddress", "InstitutionalDepartmentName",
-    "StationName", "DeviceSerialNumber", "RequestAttributesSequence", "ReferencedPatientSequence",
-    "CurrentPatientLocation", "PatientInstitutionResidence", "AdmissionID", "ServiceEpisodeID", "ImageComments",
+    "ReferringPhysicianTelephoneNumbers", "ReferringPhysicianIdentificationSequence",
+    "ConsultingPhysicianName", "PhysiciansOfRecordIdentificationSequence",
+    "PerformingPhysicianIdentificationSequence", "OperatorIdentificationSequence",
+    "RequestingPhysicianIdentificationSequence", "InstitutionName", "InstitutionAddress",
+    "InstitutionalDepartmentName", "InstitutionCodeSequence", "StationName", "DeviceSerialNumber",
+    "DetectorID", "CassetteID", "GantryID", "PlateID", "ScheduledStationAETitle", "ScheduledStationName",
+    "PerformedStationAETitle", "PerformedStationName", "RequestAttributesSequence", "ReferencedPatientSequence",
+    "CurrentPatientLocation", "PatientInstitutionResidence", "AdmissionID", "IssuerOfAdmissionID",
+    "ServiceEpisodeID", "IssuerOfServiceEpisodeID", "ServiceEpisodeDescription", "ImageComments",
     "RequestedProcedureDescription", "PerformedProcedureStepDescription", "PerformedProcedureStepID",
     "ScheduledProcedureStepDescription", "AdmittingDiagnosesDescription", "DerivationDescription", "TextComments",
-    "VisitComments", "InterpretationText", "StudyComments", "FillerOrderNumberImagingServiceRequest",
-    "PlacerOrderNumberImagingServiceRequest", "RequestingService",
+    "VisitComments", "InterpretationText", "StudyComments", "ResultsComments",
+    "FillerOrderNumberImagingServiceRequest", "PlacerOrderNumberImagingServiceRequest", "RequestingService",
+    "OrderCallbackPhoneNumber", "VerifyingObserverName", "VerifyingObserverIdentificationCodeSequence",
+    "HumanPerformerName", "ReviewerName", "NamesOfIntendedRecipientsOfResults",
+    "DistributionName", "DistributionAddress", "PersonAddress", "PersonTelephoneNumbers",
+    "ConfidentialityConstraintOnPatientDataDescription", "SpecialNeeds", "PatientState",
 ]
 # Type 2 attributes kept but emptied.
 EMPTY = ["PatientBirthDate", "ReferringPhysicianName", "AccessionNumber", "StudyID"]
@@ -69,36 +79,65 @@ class Deidentifier:
     def date_offset(self, patient_id: str) -> dt.timedelta:
         return dt.timedelta(days=-(1 + int(self._digest("date", patient_id), 16) % 730))
 
-    def apply(self, ds: Dataset) -> list[str]:
-        """De-identify in place and return warnings about residual risk."""
+    def apply(self, ds: Dataset) -> tuple[list[str], dict[str, int]]:
+        """De-identify in place. Returns residual-risk warnings and per-file audit counts."""
         warnings: list[str] = []
+        audit = {
+            "removed": 0,
+            "emptied": 0,
+            "overlays_curves_removed": 0,
+            "private_tags_removed": 0,
+            "private_tags_kept": 0,
+            "uids_remapped": 0,
+            "dates_shifted": 0,
+            "pixel_risk": 0,
+        }
         patient_id = str(ds.get("PatientID", ""))
         pseudonym = self._digest("patient", patient_id)[:10].upper()
         offset = self.date_offset(patient_id)
 
         if ds.get("BurnedInAnnotation") == "YES":
             warnings.append("BurnedInAnnotation is YES: the pixels contain text that was not removed.")
+            audit["pixel_risk"] = 1
         elif ds.get("Modality") in PIXEL_RISK_MODALITIES or "Secondary Capture" in UID(str(ds.get("SOPClassUID", ""))).name:
             warnings.append(f"{ds.get('Modality')} images often carry burned-in identifiers; review the pixels.")
+            audit["pixel_risk"] = 1
 
-        if not self.keep_private:
+        private_tags = [t for t in ds.keys() if t.is_private]
+        if self.keep_private:
+            audit["private_tags_kept"] = len(private_tags)
+        else:
+            audit["private_tags_removed"] = len(private_tags)
             ds.remove_private_tags()
+
         for keyword in REMOVE:
             if keyword in ds:
                 delattr(ds, keyword)
+                audit["removed"] += 1
         for keyword in EMPTY + ([] if self.keep_descriptions else DESCRIPTIONS):
-            if keyword in ds:
+            if keyword in ds and ds[keyword].value not in (None, ""):
                 ds[keyword].value = ""
-        for tag in [t for t in ds.keys() if t.group & 0xFF00 in (0x5000, 0x6000) and t.group % 2 == 0]:
+                audit["emptied"] += 1
+
+        overlay_tags = [t for t in ds.keys() if t.group & 0xFF00 in (0x5000, 0x6000) and t.group % 2 == 0]
+        for tag in overlay_tags:
             del ds[tag]  # curves and overlays can hold annotations
+        audit["overlays_curves_removed"] = len(overlay_tags)
 
         def visit(dataset: Dataset, elem: DataElement) -> None:
             if elem.VR == "UI" and elem.value:
+                before = elem.value
                 elem.value = self._map_uids(elem.value)
-            elif elem.VR == "PN" and elem.keyword != "PatientName":
+                if elem.value != before:
+                    audit["uids_remapped"] += 1
+            elif elem.VR == "PN" and elem.keyword != "PatientName" and elem.value not in (None, ""):
                 elem.value = ""
+                audit["emptied"] += 1
             elif elem.VR in ("DA", "DT") and elem.value and self.date_mode == "shift":
-                elem.value = _shift(elem.value, elem.VR, offset)
+                shifted = _shift(elem.value, elem.VR, offset)
+                if shifted != elem.value:
+                    audit["dates_shifted"] += 1
+                elem.value = shifted
 
         ds.walk(visit)
         ds.PatientName = f"ANON^{pseudonym}"
@@ -119,7 +158,7 @@ class Deidentifier:
         ds.DeidentificationMethodCodeSequence = Sequence([_code(v, m) for v, m in codes])
         if "SOPInstanceUID" in ds and hasattr(ds, "file_meta"):
             ds.file_meta.MediaStorageSOPInstanceUID = ds.SOPInstanceUID
-        return warnings
+        return warnings, audit
 
     def _map_uids(self, value: Any) -> Any:
         if isinstance(value, (list, tuple)) or (hasattr(value, "__iter__") and not isinstance(value, str)):
@@ -158,9 +197,28 @@ def _short(uid: Any) -> str:
 def deidentify_files(files: list[Path], output_root: Path, deidentifier: Deidentifier) -> dict[str, Any]:
     outputs: list[dict[str, str]] = []
     warnings: set[str] = set()
+    audit: dict[str, Any] = {
+        "removed_elements": 0,
+        "emptied_elements": 0,
+        "overlays_curves_removed": 0,
+        "private_tags_removed": 0,
+        "private_tags_kept": 0,
+        "uids_remapped": 0,
+        "dates_shifted": 0,
+        "pixel_risk_files": 0,
+    }
     for path in files:
         ds = read_dataset(path)
-        warnings.update(deidentifier.apply(ds))
+        file_warnings, file_audit = deidentifier.apply(ds)
+        warnings.update(file_warnings)
+        audit["removed_elements"] += file_audit["removed"]
+        audit["emptied_elements"] += file_audit["emptied"]
+        audit["overlays_curves_removed"] += file_audit["overlays_curves_removed"]
+        audit["private_tags_removed"] += file_audit["private_tags_removed"]
+        audit["private_tags_kept"] += file_audit["private_tags_kept"]
+        audit["uids_remapped"] += file_audit["uids_remapped"]
+        audit["dates_shifted"] += file_audit["dates_shifted"]
+        audit["pixel_risk_files"] += file_audit["pixel_risk"]
         # Short digests keep paths under Windows MAX_PATH; the full UIDs stay inside the files.
         target = output_root / _short(ds.StudyInstanceUID) / _short(ds.SeriesInstanceUID)
         target.mkdir(parents=True, exist_ok=True)
@@ -174,5 +232,6 @@ def deidentify_files(files: list[Path], output_root: Path, deidentifier: Deident
         "count": len(outputs), "output_dir": str(output_root), "files": outputs,
         "linkable": deidentifier.linkable, "date_mode": deidentifier.date_mode,
         "warnings": sorted(warnings),
+        "audit": audit,
         "note": "Basic-profile subset; pixel data is not scrubbed. Review before sharing outside your organization.",
     }

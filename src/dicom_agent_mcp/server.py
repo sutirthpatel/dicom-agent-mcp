@@ -236,6 +236,7 @@ def create_server(
         """Write de-identified copies of local DICOM files (basic confidentiality profile subset) to the cache.
 
         UIDs are remapped consistently, names and IDs are pseudonymised, and pixel data is not changed.
+        The result includes an audit of scrubbed elements and residual-risk warnings (e.g. burned-in text).
         """
         return await run(service.deidentify, paths, date_mode, keep_descriptions, keep_private)
 
